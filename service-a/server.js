@@ -104,5 +104,9 @@ app.get('/areas', handle(async (req, res) => {
   res.json({ data: rows });
 }));
 
-const PORT = process.env.PORT || 3000;
-app.listen(PORT, () => console.log(`Service A jalan di port ${PORT}`));
+if (require.main === module) {
+  const PORT = process.env.PORT || 3000;
+  app.listen(PORT, () => console.log(`Service A jalan di port ${PORT}`));
+}
+
+module.exports = app;
