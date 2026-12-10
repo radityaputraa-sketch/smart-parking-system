@@ -1,17 +1,51 @@
 require('dotenv').config();
+const path = require('path');
 const express = require('express');
+const Database = require('better-sqlite3');
+
 const app = express();
 app.use(express.json());
 
 const SERVICE_A_URL = process.env.SERVICE_A_URL || 'http://localhost:3000';
 const JENIS_VALID = ['motor', 'mobil'];
 
-// Data sementara (nanti diganti database lokal)
-let tariffs = { motor: 2000, mobil: 4000 }; // per jam
-let tickets = [];
-let nextId = 1;
+// ---------- Database lokal (SQLite) ----------
+const db = new Database(process.env.DB_PATH || path.join(__dirname, 'parking.db'));
 
-// Helper: panggil Service A
+db.exec(`
+  CREATE TABLE IF NOT EXISTS tariffs (
+    jenis TEXT PRIMARY KEY CHECK (jenis IN ('motor','mobil')),
+    tarif_per_jam INTEGER NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS tickets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    plat TEXT NOT NULL,
+    jenis TEXT NOT NULL CHECK (jenis IN ('motor','mobil')),
+    slot_id INTEGER NOT NULL,
+    slot_kode TEXT,
+    area TEXT,
+    waktu_masuk TEXT NOT NULL,
+    waktu_keluar TEXT,
+    durasi_jam INTEGER,
+    total_bayar INTEGER,
+    status TEXT NOT NULL DEFAULT 'aktif' CHECK (status IN ('aktif','selesai'))
+  );
+`);
+
+// Tarif awal (hanya diisi kalau belum ada)
+const seedTarif = db.prepare('INSERT OR IGNORE INTO tariffs (jenis, tarif_per_jam) VALUES (?, ?)');
+seedTarif.run('motor', 2000);
+seedTarif.run('mobil', 4000);
+
+const getTarifMap = () => {
+  const map = {};
+  for (const r of db.prepare('SELECT jenis, tarif_per_jam FROM tariffs').all()) {
+    map[r.jenis] = r.tarif_per_jam;
+  }
+  return map;
+};
+
+// ---------- Helper: panggil Service A ----------
 async function callA(path, options = {}) {
   let res;
   try {
@@ -37,6 +71,8 @@ async function callA(path, options = {}) {
 const setSlot = (slotId, status) =>
   callA(`/slots/${slotId}`, { method: 'PUT', body: JSON.stringify({ status }) });
 
+// ---------- Endpoint ----------
+
 // Health check
 app.get('/', (req, res) => res.json({ service: 'transaction-tariff-service', status: 'ok' }));
 
@@ -48,7 +84,11 @@ app.post('/entry', async (req, res) => {
     if (!plat || !JENIS_VALID.includes(jenis)) {
       return res.status(400).json({ error: 'plat dan jenis (motor/mobil) wajib diisi' });
     }
-    if (tickets.some(t => t.plat === plat && t.status === 'aktif')) {
+
+    const sudahParkir = db
+      .prepare("SELECT id FROM tickets WHERE plat = ? AND status = 'aktif'")
+      .get(plat);
+    if (sudahParkir) {
       return res.status(409).json({ error: 'Kendaraan ini masih tercatat parkir' });
     }
 
@@ -60,19 +100,21 @@ app.post('/entry', async (req, res) => {
 
     await setSlot(slot.id, 'terisi');
 
-    const ticket = {
-      id: nextId++,
-      plat,
-      jenis,
-      slot_id: slot.id,
-      slot_kode: slot.kode,
-      area: slot.area,
-      waktu_masuk: new Date().toISOString(),
-      waktu_keluar: null,
-      total_bayar: null,
-      status: 'aktif',
-    };
-    tickets.push(ticket);
+    let info;
+    try {
+      info = db
+        .prepare(
+          `INSERT INTO tickets (plat, jenis, slot_id, slot_kode, area, waktu_masuk, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'aktif')`
+        )
+        .run(plat, jenis, slot.id, slot.kode, slot.area, new Date().toISOString());
+    } catch (dbErr) {
+      // Kalau simpan tiket gagal, kembalikan slot supaya tidak "nyangkut" terisi
+      await setSlot(slot.id, 'kosong').catch(() => {});
+      throw dbErr;
+    }
+
+    const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(info.lastInsertRowid);
     res.status(201).json({ data: ticket });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
@@ -82,22 +124,26 @@ app.post('/entry', async (req, res) => {
 // POST /exit: kendaraan keluar
 app.post('/exit', async (req, res) => {
   try {
-    const ticket = tickets.find(t => t.id === Number(req.body.ticket_id));
+    const ticket = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.body.ticket_id));
     if (!ticket) return res.status(404).json({ error: 'Tiket tidak ditemukan' });
     if (ticket.status !== 'aktif') return res.status(409).json({ error: 'Tiket sudah selesai' });
 
     const keluar = new Date();
     const durasiJam = Math.max(1, Math.ceil((keluar - new Date(ticket.waktu_masuk)) / 3600000));
-    const total = durasiJam * tariffs[ticket.jenis];
+    const tarif = getTarifMap()[ticket.jenis];
+    const total = durasiJam * tarif;
 
     // Bebaskan slot dulu. Kalau gagal, tiket tetap aktif.
     await setSlot(ticket.slot_id, 'kosong');
 
-    ticket.waktu_keluar = keluar.toISOString();
-    ticket.durasi_jam = durasiJam;
-    ticket.total_bayar = total;
-    ticket.status = 'selesai';
-    res.json({ data: ticket });
+    db.prepare(
+      `UPDATE tickets
+       SET waktu_keluar = ?, durasi_jam = ?, total_bayar = ?, status = 'selesai'
+       WHERE id = ?`
+    ).run(keluar.toISOString(), durasiJam, total, ticket.id);
+
+    const updated = db.prepare('SELECT * FROM tickets WHERE id = ?').get(ticket.id);
+    res.json({ data: updated });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
   }
@@ -105,14 +151,23 @@ app.post('/exit', async (req, res) => {
 
 // GET /tickets (filter opsional ?status=aktif&plat=H1234AB)
 app.get('/tickets', (req, res) => {
-  let r = tickets;
-  if (req.query.status) r = r.filter(t => t.status === req.query.status);
-  if (req.query.plat) r = r.filter(t => t.plat === req.query.plat.toUpperCase());
-  res.json({ data: r });
+  const where = [];
+  const params = [];
+  if (req.query.status) {
+    where.push('status = ?');
+    params.push(req.query.status);
+  }
+  if (req.query.plat) {
+    where.push('plat = ?');
+    params.push(String(req.query.plat).toUpperCase());
+  }
+  const sql = `SELECT * FROM tickets ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY id`;
+  res.json({ data: db.prepare(sql).all(...params) });
 });
 
+// GET /tickets/:id
 app.get('/tickets/:id', (req, res) => {
-  const t = tickets.find(x => x.id === Number(req.params.id));
+  const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
   if (!t) return res.status(404).json({ error: 'Tiket tidak ditemukan' });
   res.json({ data: t });
 });
@@ -120,10 +175,10 @@ app.get('/tickets/:id', (req, res) => {
 // DELETE /tickets/:id: batalkan tiket
 app.delete('/tickets/:id', async (req, res) => {
   try {
-    const index = tickets.findIndex(x => x.id === Number(req.params.id));
-    if (index === -1) return res.status(404).json({ error: 'Tiket tidak ditemukan' });
-    if (tickets[index].status === 'aktif') await setSlot(tickets[index].slot_id, 'kosong');
-    tickets.splice(index, 1);
+    const t = db.prepare('SELECT * FROM tickets WHERE id = ?').get(Number(req.params.id));
+    if (!t) return res.status(404).json({ error: 'Tiket tidak ditemukan' });
+    if (t.status === 'aktif') await setSlot(t.slot_id, 'kosong');
+    db.prepare('DELETE FROM tickets WHERE id = ?').run(t.id);
     res.json({ message: 'Tiket dibatalkan' });
   } catch (err) {
     res.status(err.status || 500).json({ error: err.message });
@@ -131,15 +186,15 @@ app.delete('/tickets/:id', async (req, res) => {
 });
 
 // Tarif
-app.get('/tariffs', (req, res) => res.json({ data: tariffs }));
+app.get('/tariffs', (req, res) => res.json({ data: getTarifMap() }));
 
 app.put('/tariffs/:type', (req, res) => {
   const { type } = req.params;
   const tarif = Number(req.body.tarif_per_jam);
   if (!JENIS_VALID.includes(type)) return res.status(404).json({ error: 'Jenis tidak valid' });
   if (!(tarif > 0)) return res.status(400).json({ error: 'tarif_per_jam harus angka > 0' });
-  tariffs[type] = tarif;
-  res.json({ data: tariffs });
+  db.prepare('UPDATE tariffs SET tarif_per_jam = ? WHERE jenis = ?').run(Math.round(tarif), type);
+  res.json({ data: getTarifMap() });
 });
 
 const PORT = process.env.PORT || 4000;
