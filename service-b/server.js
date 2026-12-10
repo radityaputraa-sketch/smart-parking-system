@@ -1,3 +1,4 @@
+require('dotenv').config();
 const express = require('express');
 const app = express();
 app.use(express.json());
@@ -17,7 +18,7 @@ async function callA(path, options = {}) {
     res = await fetch(`${SERVICE_A_URL}${path}`, {
       ...options,
       headers: { 'Content-Type': 'application/json' },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(10000), // 10 detik, antisipasi cold start Vercel
     });
   } catch (err) {
     const e = new Error('Service A tidak dapat dihubungi');
